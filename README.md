@@ -5,6 +5,6 @@ keeps only flea market prices (PVP / PVE / season averages, offer counts, last l
 one small `prices.json` for the Tarkov guide at tarkov.aquapado.com.
 
 - `refresh_prices.py` — collector (also run on a PC during the day)
-- `.github/workflows/collect.yml` — runs 3 times a night (22:07, 02:07, 06:07 KST)
+- `.github/workflows/collect.yml` — tries every hour at night (22:07-07:07 KST); skips if the published file is fresh
 
 Price data © tarkov.dev contributors. Not affiliated with Battlestate Games.

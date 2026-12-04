@@ -10,6 +10,7 @@ tarkov.dev json(regular·pve, 모드당 ~17MB)을 받아 플리 거래 가능 �
 
 p[id] = [PVP 24시간 평균, PVE 24시간 평균, PVP 매물 수, PVE 매물 수, PVP 최근 최저가, PVE 최근 최저가, 시즌 평균, 시즌 매물 수, 시즌 최저가] — 없으면 0.
 sp·sv·ss = PVP·PVE·시즌 수집 시각(품목 중앙값).
+n = "2026-12:37" — 이번 달(KST) 몇 번째 올림인지. PC 와 깃허브(pado8/tarkov-prices-sync, 밤)가 같이 센다.
 """
 import argparse
 import datetime as dt
@@ -25,9 +26,11 @@ OUT = HERE / "out"
 LOG = HERE / "refresh.log"
 PROJECT = "tarkov-prices"
 BASE = "https://json.tarkov.dev"
+LIVE = f"https://{PROJECT}.pages.dev/prices.json"
 # Cloudflare Pages Free "월 빌드 500" 이 직접 업로드에도 걸리는지 공식 문서로 확인 못 함(11-30) — 걸려도 사이트 배포 몫(200)이 남게
 MIN_GAP_H = 1.9    # 올리기 최소 간격(시간) — 2 로 두면 1시간마다 도는 예약이 '2.0시간 전'에 걸려 3시간 주기가 됨(12-01)
-MONTH_CAP = 300    # 한 달 올리기 상한
+SLOW_GAP_H = 2.9   # 이번 달 올린 수가 하루 평균 몫보다 앞서면 이 간격으로(24시간 2시간마다면 월 372 라 월말에 멈춤, 12-04)
+MONTH_CAP = 300    # 한 달 올리기 상한(PC + 깃허브 합)
 HEADERS = """/prices.json
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=600
@@ -46,19 +49,51 @@ def log(msg: str) -> None:
         LOG.write_text("\n".join(lines[-1500:]) + "\n", encoding="utf-8")
 
 
-def deploy_budget() -> str | None:
-    """올려도 되면 None, 아니면 이유"""
-    if not LOG.exists():
+def kst_month() -> str:
+    return f"{dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=9):%Y-%m}"
+
+
+def month_share() -> float:
+    """이번 달(KST)이 얼마나 지났나 0~1"""
+    now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=9)
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = (start + dt.timedelta(days=32)).replace(day=1)
+    return (now - start) / (end - start)
+
+
+def live_state() -> tuple[float, int] | None:
+    """올라가 있는 파일의 (나이 시간, 이번 달 올린 횟수). 못 읽으면 None — PC 와 깃허브가 같은 값을 보고 간격·월 상한을 함께 지킨다(12-04)."""
+    try:
+        r = requests.get(LIVE, params={"t": f"{dt.datetime.now():%Y%m%d%H%M%S}"}, timeout=60)
+        r.raise_for_status()
+        d = r.json()
+        at = dt.datetime.strptime(d["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        m, _, c = str(d.get("n") or "").partition(":")
+        return (dt.datetime.now(dt.timezone.utc) - at).total_seconds() / 3600, int(c) if m == kst_month() and c.isdigit() else 0
+    except Exception as ex:  # noqa: BLE001
+        log(f"올라간 파일 확인 실패: {ex!r}")
         return None
-    ups = [ln[:19] for ln in LOG.read_text(encoding="utf-8").splitlines() if ln[20:].startswith("올림 ")]
-    now = dt.datetime.now()
-    month = [u for u in ups if u.startswith(f"{now:%Y-%m}")]
-    if len(month) >= MONTH_CAP:
-        return f"이번 달 {len(month)}번 올림(상한 {MONTH_CAP})"
-    if ups:
-        gap = (now - dt.datetime.strptime(ups[-1], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
-        if gap < MIN_GAP_H:
-            return f"마지막 올림 {gap:.1f}시간 전(최소 {MIN_GAP_H}시간)"
+
+
+def local_count() -> int:
+    """이 기계 로그의 이번 달 올림 횟수(깃허브 러너는 로그가 없어 0)"""
+    if not LOG.exists():
+        return 0
+    month = kst_month()
+    return sum(1 for ln in LOG.read_text(encoding="utf-8").splitlines() if ln.startswith(month) and ln[20:].startswith("올림 "))
+
+
+def deploy_budget(live: tuple[float, int] | None) -> str | None:
+    """올려도 되면 None, 아니면 이유. 간격·월 상한은 PC + 깃허브를 합쳐서 센다."""
+    if live is None:
+        return "올라간 파일을 못 읽어 합계를 모름 — 다음 회차에"
+    age, n = live
+    n = max(n, local_count())
+    if n >= MONTH_CAP:
+        return f"이번 달 {n}번 올림(상한 {MONTH_CAP})"
+    gap = SLOW_GAP_H if n > MONTH_CAP * month_share() else MIN_GAP_H
+    if age < gap:
+        return f"마지막 올림 {age:.1f}시간 전(최소 {gap}시간)"
     return None
 
 
@@ -100,6 +135,13 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="수집 시각이 같아도 올리기")
     a = ap.parse_args()
     OUT.mkdir(exist_ok=True)
+    live = None
+    if not (a.cache or a.no_deploy):  # 자료(모드당 17MB)를 받기 전에 확인
+        live = live_state()
+        why = None if a.force else deploy_budget(live)
+        if why:
+            log(f"건너뜀: {why}")
+            return 0
     try:
         try:  # 시즌 시세는 없어도 된다(시즌 사이 기간·받기 실패) — ss 가 비면 사이트가 시즌 보기를 숨긴다
             sea = load("pvp-season", a.cache)
@@ -129,10 +171,9 @@ def main() -> int:
     if same and not a.force:
         log(f"바뀐 것 없음 sp={doc['sp']} sv={doc['sv']} — 올리지 않음")
         return 0
-    why = None if (a.force or a.no_deploy) else deploy_budget()
-    if why:
-        log(f"건너뜀: {why}")
-        return 0
+    if live is not None:
+        doc["n"] = f"{kst_month()}:{max(live[1], local_count()) + 1}"
+        body = json.dumps(doc, separators=(",", ":"))
     pf.write_text(body, encoding="utf-8")
     (OUT / "_headers").write_text(HEADERS, encoding="utf-8")
     (OUT / "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
